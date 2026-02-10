@@ -1,0 +1,1139 @@
+"""
+Author: Dr. Joseph M Levermore Date: 09.02.2026 (United Kingdom Date Structure: dd/mm/yyyy)
+
+Description: This script conducts a statistical meta-analysis of divergent spectral peaks identified in FTIR polymer reference data, calculating metrics such as Root Mean Square Deviation (RMSD) and divergence magnitude across specific wavenumber regions. It generates a factual, quantitative report summarising spectral variations between consensus and variant groups to characterize sample heterogeneity without inferring chemical causality.
+
+1. Open Source Core (This Script) The source code in this repository is licensed under the GNU General Public License v3.0 (GPLv3). You are free to copy, distribute, and modify this backend script, provided that any derivative works are also made open source under the same license terms.
+
+2. Commercial License (GUI & Advanced Features) The Graphical User Interface (UI) and enhanced workflow tools associated with this project are not included in this repository.
+
+Note: To access the user-friendly UI, or to utilize this software in a proprietary environment without GPLv3 restrictions, please consider becoming a commercial license holder.
+"""
+
+import os
+import glob
+import json
+import warnings
+import re
+import numpy as np
+import pandas as pd
+import joblib
+from scipy.stats import pearsonr
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from functionality.downloading_storage_files.path_manager import get_storage_root
+from pathlib import Path
+# --- Ignore Warnings ---
+warnings.filterwarnings('ignore')
+
+# ================================================================================
+# VERBATIM: DEEP LEARNING MODEL ARCHITECTURES
+# ================================================================================
+
+class SEBlock_Optimized(nn.Module):
+    def __init__(self, channel, reduction=16):
+        super(SEBlock_Optimized, self).__init__()
+        self.avg_pool = nn.AdaptiveAvgPool1d(1)
+        self.fc = nn.Sequential(
+            nn.Linear(channel, max(channel // reduction, 1), bias=False),
+            nn.ReLU(inplace=True),
+            nn.Linear(max(channel // reduction, 1), channel, bias=False),
+            nn.Sigmoid()
+        )
+    def forward(self, x):
+        b, c, _ = x.size()
+        y = self.avg_pool(x).view(b, c)
+        y = self.fc(y).view(b, c, 1)
+        return x * y.expand_as(x)
+
+class ImprovedResidualModule(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size, stride, padding, dropout_rate=0.2):
+        super(ImprovedResidualModule, self).__init__()
+        self.conv1 = nn.Conv1d(in_channels, out_channels, kernel_size=kernel_size, stride=stride, padding=padding)
+        self.conv2 = nn.Conv1d(out_channels, out_channels, kernel_size=kernel_size, stride=stride, padding=padding)
+        self.bn1 = nn.BatchNorm1d(out_channels)
+        self.bn2 = nn.BatchNorm1d(out_channels)
+        self.dropout = nn.Dropout(dropout_rate)
+        self.se_block = SEBlock_Optimized(out_channels)
+        self.match_channels = nn.Conv1d(in_channels, out_channels, kernel_size=1) if in_channels != out_channels else None
+    def forward(self, x):
+        residual = x if self.match_channels is None else self.match_channels(x)
+        out = F.relu(self.bn1(self.conv1(x)))
+        out = self.dropout(out)
+        out = self.bn2(self.conv2(out))
+        out = self.se_block(out)
+        out += residual
+        out = F.relu(out)
+        return out
+
+class OptimizedSpectralCNN(nn.Module):
+    def __init__(self, num_classes, config):
+        super(OptimizedSpectralCNN, self).__init__()
+        self.config = config
+        self.conv1 = nn.Conv1d(1, config['initial_channels'], kernel_size=config['initial_kernel'], stride=1, padding=config['initial_kernel']//2)
+        self.bn1 = nn.BatchNorm1d(config['initial_channels'])
+        self.residual_layers = nn.ModuleList()
+        in_channels = config['initial_channels']
+        for i in range(config['num_residual_blocks']):
+            out_channels = config['channels_progression'][min(i, len(config['channels_progression'])-1)]
+            kernel_size = config['kernel_sizes'][i % len(config['kernel_sizes'])]
+            self.residual_layers.append(ImprovedResidualModule(in_channels, out_channels, kernel_size, stride=1, padding=kernel_size//2, dropout_rate=config['dropout_rate']))
+            in_channels = out_channels
+        self.pool = nn.MaxPool1d(kernel_size=config['pool_size'], stride=config['pool_size'])
+        self.feature_size = self._get_conv_output_size(config['input_length'])
+        fc_layers = []
+        prev_size = self.feature_size
+        for i, fc_size in enumerate(config['fc_layers']):
+            fc_layers.append(nn.Linear(prev_size, fc_size))
+            fc_layers.append(nn.ReLU())
+            fc_layers.append(nn.Dropout(config['dropout_rate']))
+            prev_size = fc_size
+        fc_layers.append(nn.Linear(prev_size, num_classes))
+        self.fc_layers = nn.Sequential(*fc_layers)
+    def _get_conv_output_size(self, input_length):
+        length = input_length // self.config['pool_size']
+        final_channels = self.config['channels_progression'][-1]
+        return length * final_channels
+    def forward(self, x, return_features=False):
+        x = F.relu(self.bn1(self.conv1(x)))
+        for layer in self.residual_layers:
+            x = layer(x)
+        x = self.pool(x)
+        features = x.view(x.size(0), -1)
+        output = self.fc_layers(features)
+        if return_features:
+            return output, features
+        return output
+
+# ================================================================================
+# VERBATIM: HELPER AND CALCULATION FUNCTIONS
+# ================================================================================
+def load_ood_model(model_dir):
+    """
+    Loads the latest OOD model, scaler, and config using the 'latest_ood_model.json' reference.
+    """
+    try:
+        json_path = os.path.join(model_dir, 'latest_ood_model.json')
+        if not os.path.exists(json_path):
+            # Fallback to legacy glob search
+            return _load_ood_model_legacy(model_dir)
+
+        with open(json_path, 'r') as f:
+            paths = json.load(f)
+
+        base_dir = os.path.dirname(json_path)
+        
+        # Handle both absolute and relative paths
+        model_path = paths['latest_model'] if os.path.isabs(paths['latest_model']) else os.path.join(base_dir, paths['latest_model'])
+        scaler_path = paths['latest_scaler'] if os.path.isabs(paths['latest_scaler']) else os.path.join(base_dir, paths['latest_scaler'])
+        config_path = paths['latest_config'] if os.path.isabs(paths['latest_config']) else os.path.join(base_dir, paths['latest_config'])
+
+        ood_model = joblib.load(model_path)
+        ood_scaler = joblib.load(scaler_path)
+        with open(config_path, 'r') as f:
+            ood_config = json.load(f)
+
+        # print(f"✅ Loaded OOD Model from {os.path.basename(model_path)}")
+        return ood_model, ood_scaler, ood_config
+
+    except Exception as e:
+        warnings.warn(f"Could not load OOD model via JSON ref. Error: {e}")
+        return None, None, None
+
+def _load_ood_model_legacy(model_dir):
+    """Legacy fallback loader using glob."""
+    try:
+        model_files = sorted(glob.glob(os.path.join(model_dir, "ood_random_forest_*.pkl")), reverse=True)
+        scaler_files = sorted(glob.glob(os.path.join(model_dir, "ood_scaler_*.pkl")), reverse=True)
+        config_files = sorted(glob.glob(os.path.join(model_dir, "ood_config_*.json")), reverse=True)
+        
+        if not model_files or not scaler_files or not config_files:
+            return None, None, None
+            
+        return joblib.load(model_files[0]), joblib.load(scaler_files[0]), json.load(open(config_files[0]))
+    except:
+        return None, None, None
+
+def load_reference_library(library_path):
+    """
+    Loads a spectral library text file, skipping comment lines starting with '#'.
+    """
+    if not os.path.exists(library_path):
+        warnings.warn(f"Library file not found: {library_path}")
+        return None, None
+
+    try:
+        df = pd.read_csv(library_path, sep='\t', header=0, comment='#')
+        
+        if df.empty or df.shape[1] < 2:
+            warnings.warn(f"Library file {library_path} appears empty or has invalid format.")
+            return None, None
+
+        spectra = df.iloc[:, 1:].to_numpy().T
+        names = [str(name).strip() for name in df.columns[1:]]
+        
+        return spectra, names
+
+    except Exception as e:
+        warnings.warn(f"Could not load library from {library_path}. Error: {e}")
+        return None, None
+
+def _calculate_best_pcc_in_library(spectrum_1d, lib_spectra, lib_names):
+    best_corr, best_match_name, best_match_spectrum = -1.0, "No Match", None
+    
+    if spectrum_1d.shape[0] != lib_spectra.shape[1]:
+        x_old = np.linspace(0, 1, spectrum_1d.shape[0])
+        x_new = np.linspace(0, 1, lib_spectra.shape[1])
+        spectrum_resampled = np.interp(x_new, x_old, spectrum_1d)
+    else:
+        spectrum_resampled = spectrum_1d
+    
+    for i, ref_spectrum in enumerate(lib_spectra):
+        if np.std(ref_spectrum) > 1e-6 and np.std(spectrum_resampled) > 1e-6:
+            correlation, _ = pearsonr(spectrum_resampled, ref_spectrum)
+            if not np.isnan(correlation) and correlation > best_corr:
+                best_corr, best_match_name = correlation, lib_names[i]
+                best_match_spectrum = ref_spectrum
+    
+    return best_corr, best_match_name, best_match_spectrum
+
+def load_class_statistics(model_dir):
+    """
+    Loads the pre-calculated class means, inverted covariance matrix, AND the PCA transformer.
+    """
+    try:
+        means_path = os.path.join(model_dir, "class_means.npy")
+        cov_path = os.path.join(model_dir, "inv_shared_cov.npy")
+        pca_path = os.path.join(model_dir, "pca_transformer.pkl")
+        
+        if not os.path.exists(means_path) or not os.path.exists(cov_path):
+            print("One or more statistics files are missing.")
+            return None, None, None
+
+        class_means = np.load(means_path)
+        inv_shared_cov = np.load(cov_path)
+        
+        pca_transformer = None
+        if os.path.exists(pca_path):
+            try:
+                pca_transformer = joblib.load(pca_path)
+            except Exception as e:
+                print(f"Failed to load pca_transformer via joblib: {e}")
+        
+        return class_means, inv_shared_cov, pca_transformer
+        
+    except Exception as e:
+        warnings.warn(f"Error loading class statistics/PCA: {e}")
+        return None, None, None
+
+def check_name_match(ml_name, pcc_name):
+    """Helper function to check if ML class name is in PCC name."""
+    if pd.isna(ml_name) or pd.isna(pcc_name):
+        return 0
+    return 1 if str(ml_name) in str(pcc_name) else 0
+
+def get_ensemble_predictions_and_metrics(spectrum_raw, models, scalers, device, class_means, inv_shared_cov, pca_transformer):
+    """
+    Generate predictions and comprehensive uncertainty metrics from ensemble models.
+    Calculates the 14+ features required by the RF OOD model.
+    """
+    eps = 1e-8
+    
+    # 1. Collect logits and features from all ensemble models
+    all_logits = []
+    all_features = []
+    
+    for i, model in enumerate(models):
+        if spectrum_raw.shape[0] != 1000:
+            x_old = np.linspace(0, 1, spectrum_raw.shape[0])
+            x_new = np.linspace(0, 1, 1000)
+            spectrum_interpolated = np.interp(x_new, x_old, spectrum_raw)
+        else:
+            spectrum_interpolated = spectrum_raw
+
+        input_tensor = torch.FloatTensor(
+            scalers[i].transform(spectrum_interpolated.reshape(1, -1))
+        ).unsqueeze(1).to(device)
+        
+        with torch.no_grad():
+            logits, features = model(input_tensor, return_features=True)
+            all_logits.append(logits.detach().cpu().numpy().flatten())
+            all_features.append(features.detach().cpu().numpy().flatten())
+
+    # 2. Convert to arrays
+    logits_mc = np.array(all_logits)
+    features_mc = np.array(all_features)
+    
+    # 3. Calculate probabilities
+    exp_mc = np.exp(logits_mc)
+    probs_mc = exp_mc / exp_mc.sum(axis=1, keepdims=True)
+    mean_probs = np.mean(probs_mc, axis=0)
+    
+    # 4. Calculate Average Embedding and apply PCA Transform
+    avg_embedding_full = np.mean(features_mc, axis=0)
+    
+    if pca_transformer is not None:
+        try:
+            avg_embedding_reduced = pca_transformer.transform(avg_embedding_full.reshape(1, -1)).flatten()
+        except ValueError:
+            # Fallback if dimension mismatch
+            avg_embedding_reduced = avg_embedding_full
+    else:
+        avg_embedding_reduced = avg_embedding_full
+
+    # 5. Basic predictions
+    predicted_class = np.argmax(mean_probs)
+    confidence = np.max(mean_probs)
+    
+    # 6. Uncertainty metrics
+    predictive_variance_sum = np.sum(np.var(probs_mc, axis=0))
+    predictive_entropy = -np.sum(mean_probs * np.log(mean_probs + eps))
+    entropies_mc = -np.sum(probs_mc * np.log(probs_mc + eps), axis=1)
+    expected_entropy = np.mean(entropies_mc)
+    mutual_information = predictive_entropy - expected_entropy
+    
+    sorted_means = np.sort(mean_probs)
+    margin = sorted_means[-1] - sorted_means[-2] if len(sorted_means) > 1 else 1.0
+    variation_ratio = 1.0 - confidence
+    
+    # 7. Temperature Scaling (T=1.5)
+    temp_exp_mc = np.exp(logits_mc / 1.5)
+    temp_probs_mc = temp_exp_mc / temp_exp_mc.sum(axis=1, keepdims=True)
+    temp_mean_probs = np.mean(temp_probs_mc, axis=0)
+    temperature_scaled_confidence = np.max(temp_mean_probs)
+    temperature_scaled_entropy = -np.sum(temp_mean_probs * np.log(temp_mean_probs + eps))
+    
+    # 8. Feature-based metrics
+    mean_feature_activation = np.mean(features_mc)
+    std_feature_activation = np.std(features_mc)
+    
+    # 9. --- EMBEDDING DISTANCE METRICS ---
+    mahalanobis_distance = 0.0
+    euclidean_embedding_dist = 0.0
+
+    if class_means is not None and inv_shared_cov is not None:
+        try:
+            if class_means.shape[1] == avg_embedding_reduced.shape[0]:
+                # Euclidean Distance to predicted class
+                dists_euclid = np.linalg.norm(class_means - avg_embedding_reduced, axis=1)
+                euclidean_embedding_dist = float(np.min(dists_euclid))
+                
+                # Mahalanobis Distance
+                diffs = class_means - avg_embedding_reduced
+                term1 = diffs @ inv_shared_cov
+                mdist_sq = np.sum(term1 * diffs, axis=1)
+                mahalanobis_distance = float(np.min(np.sqrt(mdist_sq)))
+        except Exception as e:
+            warnings.warn(f"Calculation of distance metrics failed: {e}")
+
+    # 10. --- ADVANCED FEATURE ENGINEERING ---
+    calibrated_confidence = temperature_scaled_confidence
+    confidence_entropy_ratio = confidence / (predictive_entropy + 1e-8)
+    confidence_temp_ratio = confidence / (temperature_scaled_confidence + 1e-8)
+    distance_weighted_conf = confidence / (1 + mahalanobis_distance)
+    distance_weighted_margin = margin / (1 + mahalanobis_distance)
+    embedding_confidence_ratio = confidence / (1 + euclidean_embedding_dist)
+    uncertainty_weighted_conf = confidence * (1 - predictive_entropy)
+    total_uncertainty = predictive_entropy + variation_ratio + (1 - margin)
+    uncertainty_agreement = predictive_entropy * variation_ratio
+    predictive_uncertainty = mutual_information + predictive_variance_sum
+    calibration_gap = np.abs(confidence - temperature_scaled_confidence)
+    margin_confidence_ratio = margin / (confidence + 1e-8)
+    temp_entropy_ratio = temperature_scaled_entropy / (predictive_entropy + 1e-8)
+    confidence_variation_product = confidence * (1 - variation_ratio)
+    margin_variation_product = margin * (1 - variation_ratio)
+
+    # 11. Return comprehensive metrics dictionary
+    metrics = {
+        'confidence': confidence,
+        'calibrated_confidence': calibrated_confidence,
+        'predictive_entropy': predictive_entropy,
+        'expected_entropy': expected_entropy,
+        'mutual_information': mutual_information,
+        'predictive_variance_sum': predictive_variance_sum,
+        'margin': margin,
+        'variation_ratio': variation_ratio,
+        'temperature_scaled_entropy': temperature_scaled_entropy,
+        'mahalanobis_distance': mahalanobis_distance,
+        'euclidean_embedding_dist': euclidean_embedding_dist,
+        'mean_feature_activation': mean_feature_activation,
+        'std_feature_activation': std_feature_activation,
+        
+        # Advanced
+        'confidence_entropy_ratio': confidence_entropy_ratio,
+        'confidence_temp_ratio': confidence_temp_ratio,
+        'distance_weighted_conf': distance_weighted_conf,
+        'distance_weighted_margin': distance_weighted_margin,
+        'embedding_confidence_ratio': embedding_confidence_ratio,
+        'uncertainty_weighted_conf': uncertainty_weighted_conf,
+        'total_uncertainty': total_uncertainty,
+        'uncertainty_agreement': uncertainty_agreement,
+        'predictive_uncertainty': predictive_uncertainty,
+        'calibration_gap': calibration_gap,
+        'margin_confidence_ratio': margin_confidence_ratio,
+        'temp_entropy_ratio': temp_entropy_ratio,
+        'confidence_variation_product': confidence_variation_product,
+        'margin_variation_product': margin_variation_product,
+        
+        # Aliases
+        'entropy': predictive_entropy,
+        'euclidean_distance': euclidean_embedding_dist,
+        'max_softmax': confidence,
+        'max_confidence': confidence,
+        'var_ratio': variation_ratio,
+        'std': std_feature_activation,
+        'mean_activation': mean_feature_activation
+    }
+    
+    return predicted_class, confidence, metrics
+
+def _map_library_name_to_known_class(library_name, mapping_dict):
+    """Matches a detailed library name to a standardized model class name."""
+    lib_name_lower = library_name.lower().replace('_', ' ')
+    for standard_name, search_terms in mapping_dict.items():
+        if any(term in lib_name_lower for term in search_terms):
+            return standard_name
+    return None
+
+def two_step_ood_assessment(uncertainty_metrics, pcc_r2, best_match_name, class_mapping, ood_model, ood_scaler, ood_config):
+    """
+    Performs OOD detection using Random Forest + PCC Override.
+    """
+    # Step 1: Run Random Forest OOD Model
+    uncertainty_metrics['pcc_r2'] = pcc_r2
+    
+    # Build feature vector
+    feature_vector = []
+    for name in ood_config['feature_names']:
+        feature_vector.append(uncertainty_metrics.get(name, 0.0))
+    
+    features_scaled = ood_scaler.transform([feature_vector])
+    rf_prob = ood_model.predict_proba(features_scaled)[0, 1]
+    
+    low_thresh = ood_config['optimal_thresholds']['low_threshold']
+    high_thresh = ood_config['optimal_thresholds']['high_threshold']
+    
+    if rf_prob >= high_thresh:
+        rf_decision = "ACCEPT"
+        rf_reason = f"High confidence (p={rf_prob:.2f} >= {high_thresh:.2f})"
+    elif rf_prob < low_thresh:
+        rf_decision = "REJECT_UNCERTAINTY"
+        rf_reason = f"Low confidence (p={rf_prob:.2f} < {low_thresh:.2f})"
+    else:
+        rf_decision = "VERIFY"
+        rf_reason = "Moderate confidence (requires verification)"
+
+    # Step 2: Apply PCC / Scope Overrides
+    final_decision = rf_decision
+    final_reason = rf_reason
+
+    # Scope Check
+    mapped_class = _map_library_name_to_known_class(best_match_name, class_mapping)
+    if mapped_class is None:
+        final_decision = "REJECT_OUT_OF_SCOPE"
+        final_reason = f"Best match '{best_match_name}' is not in the model's known classes"
+        
+    # Dynamic PCC Threshold
+    pcc_threshold = 0.70
+    if 'polyvinyl chloride' in best_match_name.lower():
+        pcc_threshold = 0.55
+        
+    if pcc_r2 < pcc_threshold:
+        final_decision = "REJECT_PCC"
+        final_reason = f"Low spectral similarity (r²={pcc_r2:.2f} < {pcc_threshold:.2f})"
+
+    return final_decision, final_reason, rf_decision, rf_prob
+
+# ================================================================================
+# VERBATIM: MAIN WORKFLOW FUNCTION
+# ================================================================================
+class FTIROODAnalyzer:
+    def __init__(self, models_base_path=None, library_base_path=None):
+        """
+        Initialize the FTIR OOD Analyzer.
+        If paths are not provided, they will be resolved using the path_manager.
+        """
+        # Resolve paths using path_manager if not explicitly provided
+        storage_root = get_storage_root()
+        ftir_base = storage_root / "Fourier Transform Infrared Spectroscopy"
+        
+        if models_base_path is None:
+            models_base_path = ftir_base / "models" / "ATR"
+        
+        if library_base_path is None:
+            library_base_path = ftir_base / "plasticSpectra"
+            
+        if torch.cuda.is_available():
+            self.device = torch.device("cuda")
+        elif torch.backends.mps.is_available():
+            self.device = torch.device("mps")
+        else:
+            self.device = torch.device("cpu")
+        
+        print(f"🚀 Using device: {self.device}")
+        self.models_base_path = models_base_path
+        self.library_base_path = library_base_path
+        self._lib_cache = {}
+        
+        # Updated to match your trained model's 16 classes (Indices 0-15)
+        self.class_labels = [
+            "PVC",          # 0: Polyvinyl chloride
+            "PU",           # 1: Polyurethane
+            "PS",           # 2: Polystyrene
+            "PP+FR",        # 3: Polypropylene - flame retardant
+            "PP+Green",     # 4: Polypropylene - green pigment
+            "PP+White",     # 5: Polypropylene - white pigment
+            "PP+Red",       # 6: Polypropylene - red pigment
+            "PP+GF",        # 7: Polypropylene - glass fibers
+            "PP+CaCO3",     # 8: Polypropylene with CaCO3 pigment
+            "PP",           # 9: Polypropylene
+            "PET",          # 10: Polyethylene terephthalate
+            "Polyester",    # 11: Polyester
+            "PE",           # 12: Polyethylene
+            "PA",           # 13: Polyamide
+            "LDPE",         # 14: Low-density polyethylene
+            "HDPE"          # 15: High-density polyethylene
+        ]
+
+        # Mapping for OOD Scope Check
+        # Note: Specific PP variants are mapped to generic 'polypropylene' 
+        # so they match correctly against standard library files.
+        self.class_mapping = {
+            'PVC': ['polyvinyl chloride', 'pvc'],
+            'PU': ['polyurethane', 'pu'],
+            'PS': ['polystyrene', 'ps'],
+            'PET': ['polyethylene terephthalate', 'pet'],
+            'Polyester': ['polyester'],
+            'PE': ['polyethylene', 'pe'],
+            'PA': ['polyamide', 'nylon', 'pa'],
+            'LDPE': ['low-density polyethylene', 'low density polyethylene', 'ldpe'],
+            'HDPE': ['high-density polyethylene', 'high density polyethylene', 'hdpe'],
+            
+            # Polypropylene & Variants
+            'PP': ['polypropylene', 'pp'],
+            'PP+FR': ['polypropylene', 'pp'],
+            'PP+Green': ['polypropylene', 'pp'],
+            'PP+White': ['polypropylene', 'pp'],
+            'PP+Red': ['polypropylene', 'pp'],
+            'PP+GF': ['polypropylene', 'pp'],
+            'PP+CaCO3': ['polypropylene', 'pp']
+        }
+
+        
+        # Lazy load models and data
+        self.primary_ensemble = None
+        self.primary_scalers = None
+        self.ood_model = None
+        self.ood_scaler = None
+        self.ood_config = None
+        self.class_means = None
+        self.inv_shared_cov = None
+        self.pca_transformer = None
+        self.reference_libraries = {}
+
+    def _lazy_load(self, excitation_wavelength):
+        """
+        Loads models, libraries, and statistics on first use.
+        Dynamically loads the correct library based on FTIR mode (ATR, Transmission, etc.).
+        """
+        # 1. Load Library first (needed for Correlation)
+        # For FTIR, 'excitation_wavelength' typically contains the mode string (e.g., "ATR", "Transmission")
+        lib_key = str(excitation_wavelength).replace(" nm", "")
+        
+        # Determine the base directory for libraries
+        storage_root = get_storage_root()
+        default_path = storage_root / "Fourier Transform Infrared Spectroscopy" / "plasticSpectra"
+        base_path = Path(self.library_base_path) if self.library_base_path else default_path
+
+        # If we haven't successfully loaded this key yet
+        if lib_key not in self.reference_libraries or self.reference_libraries[lib_key][0] is None:
+            
+            spectra, names, wavelengths = None, None, None
+            found_path = None
+
+            # --- STRATEGY A: Exact Match (e.g., "Transmission_plastic_library.txt") ---
+            target_path = base_path / f"{lib_key}_plastic_library.txt"
+            
+            # --- STRATEGY B: Fallback to ATR if specific mode missing ---
+            fallback_path = base_path / "ATR_plastic_library.txt"
+
+            if target_path.exists():
+                found_path = target_path
+            elif fallback_path.exists():
+                print(f"⚠️ Specific library for '{lib_key}' not found. Falling back to ATR.")
+                found_path = fallback_path
+            
+            # --- STRATEGY C: Fuzzy Search (Last Resort) ---
+            if not found_path and base_path.exists():
+                candidates = list(base_path.glob("*.txt"))
+                # Try to find one with the key in the name
+                for c in candidates:
+                    if lib_key.lower() in c.name.lower():
+                        found_path = c
+                        break
+                
+                # If still nothing, take the largest txt file
+                if not found_path and candidates:
+                    candidates.sort(key=lambda x: x.stat().st_size, reverse=True)
+                    found_path = candidates[0]
+
+            # --- LOAD DATA ---
+            if found_path:
+                try:
+                    spectra, names = load_reference_library(str(found_path))
+                    if spectra is not None:
+                        # Assume standard FTIR range if loading manually, otherwise interpolate later
+                        wavelengths = np.linspace(400, 4000, spectra.shape[1])
+                except Exception as e:
+                    print(f"❌ Error reading library file: {e}")
+            else:
+                print(f"❌ Critical: No library files found in {base_path}")
+
+            # Store result tuple (Spectra, Names, Wavelengths)
+            self.reference_libraries[lib_key] = (spectra, names, wavelengths)
+
+        # 2. Attempt to Load ML Models (Only if we haven't tried or failed before)
+        if self.primary_ensemble is None:
+            try:
+                config_path = os.path.join(self.models_base_path, "ensemble_info.json")
+                
+                if not os.path.exists(config_path):
+                    self.primary_ensemble = "MISSING" 
+                    return
+
+                with open(config_path, 'r') as f: config_data = json.load(f)
+                config = config_data['model_config']['model_config']
+                
+                model_files = sorted(glob.glob(os.path.join(self.models_base_path, "model_fold_*.pth")))
+                scaler_files = sorted(glob.glob(os.path.join(self.models_base_path, "scaler_fold_*.joblib")))
+                
+                if not model_files:
+                    self.primary_ensemble = "MISSING"
+                    return
+
+                self.primary_ensemble, self.primary_scalers = [], []
+                for mf, sf in zip(model_files, scaler_files):
+                    model = OptimizedSpectralCNN(len(self.class_labels), config)
+                    model.load_state_dict(torch.load(mf, map_location=self.device))
+                    model.to(self.device).eval()
+                    self.primary_ensemble.append(model)
+                    self.primary_scalers.append(joblib.load(sf))
+                
+                # Load Class Statistics
+                ood_stats_path = os.path.join(self.models_base_path, "OOD")
+                self.class_means, self.inv_shared_cov, self.pca_transformer = load_class_statistics(ood_stats_path)
+                
+            except Exception as e:
+                warnings.warn(f"Failed to load ML models: {e}")
+                self.primary_ensemble = "MISSING"
+
+        # 3. Load RF OOD Model
+        if self.ood_model is None and self.primary_ensemble != "MISSING":
+            try:
+                self.ood_model, self.ood_scaler, self.ood_config = load_ood_model(os.path.join(self.models_base_path, "OOD"))
+                if self.ood_model is None:
+                    self.primary_ensemble = "MISSING"
+            except:
+                self.primary_ensemble = "MISSING"
+
+    def _calculate_pcc_matches_top3(self, spectrum, lib_spectra, lib_names):
+        """Calculates PCC against library and returns top 3 matches for feature extraction."""
+        correlations = []
+        #print('spectrum', spectrum)
+        if spectrum.shape[0] != lib_spectra.shape[1]:
+            x_old = np.linspace(0, 1, spectrum.shape[0])
+            x_new = np.linspace(0, 1, lib_spectra.shape[1])
+            spectrum_resampled = np.interp(x_new, x_old, spectrum)
+        else:
+            spectrum_resampled = spectrum
+            # print('spectrum_resampled', spectrum_resampled)
+          
+        
+        for i, ref_spectrum in enumerate(lib_spectra):
+             if np.std(ref_spectrum) > 1e-6 and np.std(spectrum_resampled) > 1e-6:
+                corr, _ = pearsonr(spectrum_resampled, ref_spectrum)
+                val = 0.0 if np.isnan(corr) else corr
+                correlations.append({'name': lib_names[i], 'score': val})
+             else:
+                correlations.append({'name': lib_names[i], 'score': 0.0})
+        
+        sorted_correlations = sorted(correlations, key=lambda x: x['score'], reverse=True)
+        top_matches = sorted_correlations[:3]
+        while len(top_matches) < 3:
+            top_matches.append({'name': 'N/A', 'score': 0.0})
+            
+        return top_matches
+
+    def run_analysis(self, spectrum, excitation_wavelength):
+        """
+        Runs the full OOD and PCC analysis on a single spectrum.
+        Handles FTIR modes (ATR, Transmission, Reflectance) specifically.
+        """
+        self._lazy_load(excitation_wavelength)
+        
+        # 1. Determine Mode and Pre-process for Matching
+        ftir_mode = str(excitation_wavelength)
+        
+        spectrum_for_pcc = spectrum.copy()
+        
+        # 2. Get Library & Calculate PCC
+        lib_key = ftir_mode.replace(" nm", "") 
+        
+        if lib_key not in self.reference_libraries or self.reference_libraries[lib_key][0] is None:
+            lib_key = "ATR" 
+            
+        # --- FIX: Provide default tuple with 3 values ---
+        lib_spectra, lib_names, lib_wavelengths = self.reference_libraries.get(lib_key, (None, None, None))
+
+        if lib_spectra is None:
+            # Use path_manager for default library path
+            storage_root = get_storage_root()
+            default_lib_path = storage_root / "Fourier Transform Infrared Spectroscopy" / "plasticSpectra" / "ATR_plastic_library.txt"
+            if default_lib_path.exists():
+                lib_spectra, lib_names = load_reference_library(str(default_lib_path))
+                # Generate standard wavelengths if loading fallback manually
+                if lib_spectra is not None:
+                     lib_wavelengths = np.linspace(400, 4000, lib_spectra.shape[1])
+            else:
+                raise FileNotFoundError(f"Reference library not found at {default_lib_path}")
+
+        # Calculate matches
+        # Note: You might need to pass lib_wavelengths here if your pcc calculation uses it
+        # For now, keeping your existing signature unless you want to update _calculate_pcc_matches_top3 too
+        pcc_matches = self._calculate_pcc_matches_top3(spectrum_for_pcc, lib_spectra, lib_names)
+        pcc_best_match = pcc_matches[0]['name']
+        pcc_best_r = pcc_matches[0]['score']
+        pcc_best_r2 = pcc_best_r
+        
+        best_match_spectrum = None
+        try:
+            if lib_names and lib_spectra is not None:
+                match_index = lib_names.index(pcc_best_match)
+                best_match_spectrum = lib_spectra[match_index]
+        except (ValueError, IndexError):
+            best_match_spectrum = None
+        
+        # 3. Check if ML Model Exists / Should be used
+        use_ml_model = (ftir_mode == "ATR" or ftir_mode == "raman") and self.primary_ensemble != "MISSING"
+
+        # --- FIX: Fail-safe check. If OOD model is None, force use_ml_model to False ---
+        if use_ml_model and self.ood_model is None:
+            use_ml_model = False
+
+        if not use_ml_model:
+            # --- CORRELATION ONLY PATH ---
+            reason = f"{ftir_mode} Mode: Analyzed using trough features (Correlation only)."
+            
+            return {
+                "cnn_prediction": "N/A (Correlation Only)",
+                "cnn_confidence": 0.0,
+                "pcc_best_match": pcc_best_match,
+                "pcc_r2_score": pcc_best_r2,
+                "rf_ood_decision": "N/A",
+                "rf_ood_probability": 0.0,
+                "final_ood_decision": "CORRELATION_ONLY",
+                "ood_reason": reason,
+                "mahalanobis_distance": 0.0,
+                "reference_spectrum": best_match_spectrum,
+                "top_matches": pcc_matches 
+            }
+
+        # 4. Run Deep Learning Metrics (If Model Exists)
+        pred_idx, confidence, metrics = get_ensemble_predictions_and_metrics(
+            spectrum, self.primary_ensemble, self.primary_scalers, self.device,
+            self.class_means, self.inv_shared_cov, self.pca_transformer
+        )
+        
+        # 5. Assemble ALL Features for the OOD RF Model
+        ml_class_name = self.class_labels[pred_idx] if pred_idx < len(self.class_labels) else "Unknown"
+        
+        metrics['pcc_best_match_score'] = pcc_best_r
+        metrics['pcc_margin_1_2'] = pcc_best_r - pcc_matches[1]['score']
+        metrics['pcc_margin_1_3'] = pcc_best_r - pcc_matches[2]['score']
+        metrics['hybrid_confidence_pcc'] = metrics['confidence'] * pcc_best_r
+        
+        # Name matching features
+        match_1 = check_name_match(ml_class_name, pcc_matches[0]['name'])
+        match_2 = check_name_match(ml_class_name, pcc_matches[1]['name'])
+        match_3 = check_name_match(ml_class_name, pcc_matches[2]['name'])
+        
+        metrics['pcc_match_1'] = float(match_1) 
+        metrics['pcc_match_2'] = float(match_2)
+        metrics['pcc_match_3'] = float(match_3)
+
+        metrics['pcc_ml_match_score'] = (match_1 * 3) + (match_2 * 2) + (match_3 * 1)
+
+        # 6. Run Two-Stage OOD Assessment
+        final_decision, final_reason, rf_decision, rf_prob = two_step_ood_assessment(
+            metrics, pcc_best_r2, pcc_best_match, self.class_mapping,
+            self.ood_model, self.ood_scaler, self.ood_config
+        )
+        
+        return {
+            "cnn_prediction": ml_class_name,
+            "cnn_confidence": confidence,
+            "pcc_best_match": pcc_best_match,
+            "pcc_r2_score": pcc_best_r2,
+            "rf_ood_decision": rf_decision,  
+            "rf_ood_probability": rf_prob,
+            "final_ood_decision": final_decision, 
+            "ood_reason": final_reason,
+            "mahalanobis_distance": metrics['mahalanobis_distance'],
+            "reference_spectrum": best_match_spectrum,
+            "top_matches": pcc_matches 
+        }
+
+    # --- BATCH PROCESSING FUNCTIONS (ADDED FOR SYMMETRY) ---
+    # --- BATCH PROCESSING FUNCTIONS ---
+    def run_batch_analysis(self, spectra_batch, wavelengths, excitation_wavelength, batch_size=None, progress_callback=None):
+        """
+        Complete GPU-accelerated batch analysis for FTIR.
+        Enforces ML usage ONLY for ATR mode and ensures correct library caching.
+        """
+        # 1. Initialize models and paths
+        self._lazy_load(excitation_wavelength)
+        
+        ftir_mode = str(excitation_wavelength).replace(" nm", "")
+        lib_key = ftir_mode
+        
+        # 2. Extract Library
+        lib_data = self.reference_libraries.get(lib_key)
+        
+        # Fallback logic
+        if not lib_data or lib_data[0] is None:
+             # Try ATR fallback
+             self._lazy_load("ATR")
+             lib_data = self.reference_libraries.get("ATR")
+             # If we fell back, we must update the key so the cache knows which lib we are actually using
+             if lib_data and lib_data[0] is not None:
+                 lib_key = "ATR"
+
+        if not lib_data or lib_data[0] is None:
+             print(f"❌ Error: Library not found for {excitation_wavelength}")
+             return [{
+                'cnn_prediction': 'Error', 'cnn_confidence': 0.0,
+                'pcc_best_match': 'Library Missing', 'pcc_r2_score': 0.0,
+                'final_ood_decision': 'REJECT', 'ood_reason': 'Reference library not found',
+                'status_color': 'red_700', 'reference_spectrum': None, 'mahalanobis_distance': 0.0
+            } for _ in range(len(spectra_batch))]
+
+        lib_spectra, lib_names, lib_wavelengths = lib_data
+        
+        n_spectra = spectra_batch.shape[0]
+        
+        # 3. STRICT CHECK: Is this ATR?
+        use_ml_model = (ftir_mode == "ATR") and (self.primary_ensemble != "MISSING")
+        
+        if use_ml_model and self.ood_model is None:
+            use_ml_model = False
+
+        if batch_size is None:
+            if self.device.type == "cuda": batch_size = 1024 
+            elif self.device.type == "mps": batch_size = 512 
+            else: batch_size = 128 
+        
+        print(f"🎯 FTIR Batch: {n_spectra} spectra | Mode: {ftir_mode} | Lib: {lib_key} | ML: {use_ml_model}")
+        
+        results = []
+        
+        # 4. Processing Loop
+        for batch_start in range(0, n_spectra, batch_size):
+            batch_end = min(batch_start + batch_size, n_spectra)
+            current_batch = spectra_batch[batch_start:batch_end].astype(np.float32)
+            
+            if progress_callback:
+                progress_callback(batch_end / n_spectra)
+            
+            # --- PAD FIX for Single Sample ---
+            original_batch_len = current_batch.shape[0]
+            is_padded = False
+            if original_batch_len == 1:
+                current_batch = np.vstack([current_batch, current_batch])
+                is_padded = True
+            
+            # --- STAGE 1: PCC (Pass lib_key here!) ---
+            if self.device.type in ("cuda", "mps"):
+                batch_pcc_results = self._batch_pcc_gpu(
+                    current_batch, 
+                    wavelengths, 
+                    lib_spectra, 
+                    lib_names, 
+                    lib_wavelengths,
+                    lib_key=lib_key  # <--- CRITICAL FIX
+                )
+            else:
+                batch_pcc_results = self._batch_pcc_calculation(
+                    current_batch, wavelengths, lib_spectra, lib_names, lib_wavelengths, use_range_aware=False
+                )
+            
+            # --- STAGE 2: CNN (CONDITIONAL) ---
+            if use_ml_model:
+                batch_cnn_results = self._batch_cnn_inference(current_batch)
+            else:
+                # Fill with dummy data for non-ML modes
+                batch_cnn_results = [{
+                    'pred_idx': 0, 'confidence': 0.0, 
+                    'metrics': {'mahalanobis_distance': 0.0}
+                } for _ in range(len(current_batch))]
+
+            # --- RESTORE PADDING ---
+            if is_padded:
+                batch_pcc_results = batch_pcc_results[:original_batch_len]
+                batch_cnn_results = batch_cnn_results[:original_batch_len]
+                current_batch = current_batch[:original_batch_len]
+
+            # --- STAGE 3: Final Decision ---
+            for i in range(len(current_batch)):
+                pcc_res = batch_pcc_results[i]
+                cnn_res = batch_cnn_results[i]
+                
+                ml_class_name = "N/A (Correlation Only)"
+                rf_decision = "N/A"
+                rf_prob = 0.0
+                final_decision = "CORRELATION_ONLY"
+                final_reason = f"Mode {ftir_mode}: Correlation matching only"
+                status_color = "orange_700"
+
+                if use_ml_model:
+                    metrics = cnn_res['metrics']
+                    metrics['pcc_best_match_score'] = pcc_res['pcc_r2']
+                    metrics['pcc_margin_1_2'] = 0.0 
+                    metrics['hybrid_confidence_pcc'] = cnn_res['confidence'] * pcc_res['pcc_r2']
+                    
+                    ml_class_name = self.class_labels[cnn_res['pred_idx']]
+                    
+                    final_decision, final_reason, rf_decision, rf_prob = two_step_ood_assessment(
+                        metrics, 
+                        pcc_res['pcc_r2'], 
+                        pcc_res['best_match'],
+                        self.class_mapping,
+                        self.ood_model, 
+                        self.ood_scaler, 
+                        self.ood_config
+                    )
+
+                    if "ACCEPT" in final_decision: status_color = "green_700"
+                    elif "REJECT" in final_decision: status_color = "red_700"
+                    else: status_color = "orange_700"
+                
+                results.append({
+                    "cnn_prediction": ml_class_name,
+                    "cnn_confidence": cnn_res['confidence'],
+                    "pcc_best_match": pcc_res['best_match'],
+                    "pcc_r2_score": pcc_res['pcc_r2'],
+                    "rf_ood_decision": rf_decision,
+                    "rf_ood_probability": rf_prob,
+                    "final_ood_decision": final_decision,
+                    "ood_reason": final_reason,
+                    "status_color": status_color,
+                    "reference_spectrum": pcc_res['ref_spectrum'],
+                    "mahalanobis_distance": cnn_res['metrics'].get('mahalanobis_distance', 0.0) if use_ml_model else 0.0
+                })
+        
+        return results
+    
+    def _batch_pcc_gpu(self, spectra_batch, wavelengths, lib_spectra, lib_names, lib_wavelengths, lib_key):
+        """
+        Massively parallel Pearson Correlation on GPU (MPS/CUDA).
+        UPDATED: Accepts 'lib_key' to prevent caching collisions between ATR/Transmission.
+        """
+        n_spectra = spectra_batch.shape[0]
+        n_lib = lib_spectra.shape[0]
+        
+        # 1. Resample library to match input wavelengths (CPU, cached)
+        # FIX: Include lib_key in cache_key so ATR and Transmission don't overwrite each other
+        cache_key = (lib_key, len(wavelengths), float(wavelengths[0]), float(wavelengths[-1]))
+        
+        if cache_key not in self._lib_cache:
+            lib_aligned = np.zeros((n_lib, len(wavelengths)), dtype=np.float32)
+            for i in range(n_lib):
+                lib_aligned[i] = np.interp(wavelengths, lib_wavelengths, lib_spectra[i])
+            self._lib_cache[cache_key] = lib_aligned
+        else:
+            lib_aligned = self._lib_cache[cache_key]
+        
+        # 2. Upload to GPU
+        batch_t = torch.tensor(spectra_batch.astype(np.float32), device=self.device)
+        lib_t = torch.tensor(lib_aligned, device=self.device)
+        
+        # 3. Vectorized z-score normalization
+        eps = 1e-8
+        b_norm = (batch_t - batch_t.mean(dim=1, keepdim=True)) / (batch_t.std(dim=1, keepdim=True) + eps)
+        l_norm = (lib_t - lib_t.mean(dim=1, keepdim=True)) / (lib_t.std(dim=1, keepdim=True) + eps)
+        
+        # 4. Matrix Multiplication
+        N = batch_t.shape[1]
+        corr_matrix = torch.matmul(b_norm, l_norm.T) / (N - 1)
+        
+        # 5. Extract best matches
+        best_scores, best_indices = torch.max(corr_matrix, dim=1)
+        
+        scores_cpu = best_scores.cpu().numpy()
+        indices_cpu = best_indices.cpu().numpy()
+        
+        results = []
+        for i in range(n_spectra):
+            idx = indices_cpu[i]
+            results.append({
+                'pcc_r2': float(np.clip(scores_cpu[i], -1.0, 1.0)),
+                'best_match': lib_names[idx],
+                'ref_spectrum': lib_spectra[idx]
+            })
+        return results
+    
+
+    def _batch_cnn_inference(self, spectra_batch):
+        """
+        Highly optimized batch CNN inference with vectorized metric computation.
+        Uses keepdims=True to prevent AxisErrors on single-sample batches.
+        """
+        n_spectra = spectra_batch.shape[0]
+        eps = 1e-8
+        
+        # 1. GPU/Inference Pass: Collect outputs
+        all_logits = []
+        all_features = []
+        
+        with torch.no_grad():
+            for i, model in enumerate(self.primary_ensemble):
+                scaled = self.primary_scalers[i].transform(spectra_batch)
+                input_tensor = torch.FloatTensor(scaled).unsqueeze(1).to(self.device)
+                
+                logits, features = model(input_tensor, return_features=True)
+                # IMPORTANT: Do not use .flatten() here, keep batch dim
+                all_logits.append(logits.cpu().numpy())
+                all_features.append(features.cpu().numpy())
+        
+        # Stack: (n_spectra, n_ensemble, n_classes/features)
+        # Note: torch models return (N, Classes), so append creates list of (N, Classes)
+        # stack(axis=1) creates (N, Ensemble, Classes)
+        logits_stack = np.stack(all_logits, axis=1) 
+        features_stack = np.stack(all_features, axis=1)
+        
+        # 2. Vectorized Metrics
+        # Softmax
+        logits_max = logits_stack.max(axis=2, keepdims=True)
+        exp_logits = np.exp(logits_stack - logits_max)
+        probs = exp_logits / exp_logits.sum(axis=2, keepdims=True)
+        
+        # Mean probs
+        mean_probs = probs.mean(axis=1) # (n_spectra, n_classes)
+        
+        # Predictions
+        predicted_classes = np.argmax(mean_probs, axis=1)
+        confidences = np.max(mean_probs, axis=1)
+        
+        # Uncertainty
+        predictive_entropy = -np.sum(mean_probs * np.log(mean_probs + eps), axis=1)
+        entropies_per_model = -np.sum(probs * np.log(probs + eps), axis=2)
+        expected_entropy = np.mean(entropies_per_model, axis=1)
+        mutual_information = np.maximum(predictive_entropy - expected_entropy, 0)
+        
+        # Variance
+        predictive_variance_sum = np.sum(np.var(probs, axis=1), axis=1)
+        variation_ratio = 1.0 - confidences
+        
+        # Margin
+        sorted_probs = np.sort(mean_probs, axis=1)
+        margins = sorted_probs[:, -1] - sorted_probs[:, -2]
+        
+        # Temperature Scaling
+        temp_logits = logits_stack / 1.5
+        temp_max = temp_logits.max(axis=2, keepdims=True)
+        temp_exp = np.exp(temp_logits - temp_max)
+        temp_probs = temp_exp / temp_exp.sum(axis=2, keepdims=True)
+        temp_mean_probs = temp_probs.mean(axis=1)
+        # This is where AxisError usually happened - ensure dims are correct
+        temp_scaled_conf = np.max(temp_mean_probs, axis=1)
+        temp_scaled_entropy = -np.sum(temp_mean_probs * np.log(temp_mean_probs + eps), axis=1)
+        
+        # Features
+        mean_feature_act = np.mean(features_stack, axis=(1, 2))
+        std_feature_act = np.std(features_stack, axis=(1, 2))
+        
+        # Embeddings & PCA
+        avg_embeddings = np.mean(features_stack, axis=1)
+        if self.pca_transformer is not None:
+            try:
+                avg_embeddings_reduced = self.pca_transformer.transform(avg_embeddings)
+            except ValueError:
+                avg_embeddings_reduced = avg_embeddings
+        else:
+            avg_embeddings_reduced = avg_embeddings
+
+        # Distance Metrics
+        mahalanobis_distances = np.zeros(n_spectra)
+        euclidean_distances = np.zeros(n_spectra)
+        
+        if self.class_means is not None and self.inv_shared_cov is not None:
+            if self.class_means.shape[1] == avg_embeddings_reduced.shape[1]:
+                # Vectorized calculation loop (safest for memory)
+                for i in range(n_spectra):
+                    emb = avg_embeddings_reduced[i]
+                    diffs = self.class_means - emb
+                    # Euclidean
+                    euclidean_distances[i] = np.min(np.linalg.norm(diffs, axis=1))
+                    # Mahalanobis
+                    mdist_sq = np.sum((diffs @ self.inv_shared_cov) * diffs, axis=1)
+                    mahalanobis_distances[i] = np.min(np.sqrt(np.maximum(mdist_sq, 0)))
+
+        # Build Results
+        results = []
+        for i in range(n_spectra):
+            conf = confidences[i]
+            p_ent = predictive_entropy[i]
+            marg = margins[i]
+            t_conf = temp_scaled_conf[i]
+            mahal = mahalanobis_distances[i]
+            euclid = euclidean_distances[i]
+            v_rat = variation_ratio[i]
+            
+            metrics = {
+                'confidence': conf,
+                'calibrated_confidence': t_conf,
+                'predictive_entropy': p_ent,
+                'expected_entropy': expected_entropy[i],
+                'mutual_information': mutual_information[i],
+                'predictive_variance_sum': predictive_variance_sum[i],
+                'margin': marg,
+                'variation_ratio': v_rat,
+                'temperature_scaled_entropy': temp_scaled_entropy[i],
+                'mahalanobis_distance': mahal,
+                'euclidean_embedding_dist': euclid,
+                'mean_feature_activation': mean_feature_act[i],
+                'std_feature_activation': std_feature_act[i],
+                
+                # Advanced Ratios
+                'confidence_entropy_ratio': conf / (p_ent + eps),
+                'confidence_temp_ratio': conf / (t_conf + eps),
+                'distance_weighted_conf': conf / (1 + mahal),
+                'distance_weighted_margin': marg / (1 + mahal),
+                'embedding_confidence_ratio': conf / (1 + euclid),
+                'uncertainty_weighted_conf': conf * (1 - p_ent),
+                'total_uncertainty': p_ent + v_rat + (1 - marg),
+                'uncertainty_agreement': p_ent * v_rat,
+                'predictive_uncertainty': mutual_information[i] + predictive_variance_sum[i],
+                'calibration_gap': np.abs(conf - t_conf),
+                'margin_confidence_ratio': marg / (conf + eps),
+                'temp_entropy_ratio': temp_scaled_entropy[i] / (p_ent + eps),
+                'confidence_variation_product': conf * (1 - v_rat),
+                'margin_variation_product': marg * (1 - v_rat),
+                
+                # Aliases
+                'entropy': p_ent,
+                'euclidean_distance': euclid,
+                'max_softmax': conf,
+                'max_confidence': conf,
+                'var_ratio': v_rat,
+                'std': std_feature_act[i],
+                'mean_activation': mean_feature_act[i]
+            }
+            
+            results.append({
+                'pred_idx': predicted_classes[i],
+                'confidence': conf,
+                'metrics': metrics
+            })
+        
+        return results
